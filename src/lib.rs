@@ -207,6 +207,12 @@ fn launch_vm(
 ) -> Result<u8> {
     let _span = tracing::info_span!("vm", %id).entered();
 
+    // libkrun serves the host /nix/store into the guest over an in-process
+    // virtiofs, so every file the guest holds open costs an FD on *this*
+    // process. The child inherits our RLIMIT_NOFILE through fork; raise it
+    // before we fork so a busy guest doesn't exhaust macOS's stingy default.
+    raise_nofile_limit();
+
     // Open vmnet *before* fork. The interface_ref + dispatch queue are
     // valid only in the process that created them, so the parent owns
     // them and pumps packets; the child inherits the bare FD via fork.
@@ -1676,6 +1682,77 @@ fn configure_and_start_vm(
     debug!("krun_start_enter");
     krun_check(unsafe { krun_start_enter(ctx) }, "krun_start_enter")?;
     Ok(())
+}
+
+/// Raise this process's open-file limit to the kernel's per-process ceiling.
+///
+/// libkrun's in-process virtiofs keeps a host FD open for every file the
+/// guest has open. macOS ships a tiny default soft limit (RLIMIT_NOFILE =
+/// 256), so a busy guest — many shells, parallel Nix builds reading thousands
+/// of shared objects — exhausts it, and store reads start failing inside the
+/// guest with EMFILE ("cannot open shared object file", "Error 24"). A process
+/// may raise its own soft limit up to `kern.maxfilesperproc` without privilege.
+fn raise_nofile_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "getrlimit(RLIMIT_NOFILE) failed; leaving FD limit at default",
+        );
+        return;
+    }
+
+    // macOS enforces kern.maxfilesperproc no matter what rlim_max reports
+    // (it's frequently RLIM_INFINITY); setrlimit above that ceiling fails
+    // with EINVAL. Clamp the target to the real per-process ceiling.
+    let ceiling = maxfilesperproc().unwrap_or(10_240);
+
+    // Prefer raising both soft and hard to the ceiling; if the hard bump
+    // is denied (needs privilege), settle for the soft limit up to the
+    // existing hard cap.
+    let want = libc::rlimit {
+        rlim_cur: ceiling,
+        rlim_max: ceiling,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &want) } == 0 {
+        debug!(limit = ceiling, "raised RLIMIT_NOFILE");
+        return;
+    }
+
+    let cap = if lim.rlim_max == libc::RLIM_INFINITY {
+        ceiling
+    } else {
+        lim.rlim_max.min(ceiling)
+    };
+    lim.rlim_cur = cap;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
+        debug!(limit = cap, "raised RLIMIT_NOFILE soft limit");
+    } else {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "setrlimit(RLIMIT_NOFILE) failed; FD limit may be too low for large guests",
+        );
+    }
+}
+
+/// `kern.maxfilesperproc` — the kernel's hard ceiling on a single process's
+/// open FDs on macOS. `setrlimit(RLIMIT_NOFILE, …)` above this fails.
+fn maxfilesperproc() -> Option<libc::rlim_t> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            b"kern.maxfilesperproc\0".as_ptr() as *const c_char,
+            &mut val as *mut _ as *mut c_void,
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && val > 0).then_some(val as libc::rlim_t)
 }
 
 fn krun_check(rc: i32, what: &str) -> Result<()> {
